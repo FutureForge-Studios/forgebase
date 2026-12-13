@@ -576,7 +576,7 @@ func (a *app) backupNow(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c",
-		fmt.Sprintf(`docker exec pgforge-db pg_dump -U postgres -Fc -Z zstd:9 -d %q > %q`, slug, tmp))
+		fmt.Sprintf(`docker exec pgforge-db pg_dump -U postgres -Fc -Z zstd:level=9,long -d %q > %q`, slug, tmp))
 	cmbOut, err := cmd.CombinedOutput()
 	if err != nil {
 		os.Remove(tmp)

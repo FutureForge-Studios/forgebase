@@ -1,7 +1,12 @@
 #!/bin/sh
 #
 # ForgeBase nightly backups. Three layers every night:
-#   1. logical:  pg_dump -Fc -Z zstd:9 of every database + pg_dumpall globals
+#   1. logical:  pg_dump -Fc -Z zstd:level=9,long of every database + globals.
+#                "long" = long-distance matching, a 128MB window instead of 4MB,
+#                so JSON payloads repeated across far-apart rows are stored once.
+#                Measured 2026-12-13 on fact_listing_health_daily_y2026m11:
+#                235.2 MB -> 157.9 MB (-33%) and faster (141s vs 157s). Plain
+#                pg_restore and the stock zstd CLI read it (window = 2^27).
 #                -> /opt/pgforge-backups/dumps/, TIERED retention: the newest
 #                dump_keep_daily (default 5) dumps per database plus the newest
 #                dump per ISO week for dump_keep_weekly (default 0) weeks, with
@@ -243,7 +248,7 @@ for db in $(docker exec "$CONT" psql -U postgres -tAc \
     echo "  == $db unchanged, skipped"
     continue
   fi
-  if docker exec "$CONT" pg_dump -U postgres -Fc -Z zstd:9 -d "$db" > "$OUT/dumps/$db-$DATE.dump" 2>"$OUT/.err"; then
+  if docker exec "$CONT" pg_dump -U postgres -Fc -Z zstd:level=9,long -d "$db" > "$OUT/dumps/$db-$DATE.dump" 2>"$OUT/.err"; then
     echo "  ok dump $db ($(wc -c < "$OUT/dumps/$db-$DATE.dump") bytes)"
     printf '%s' "$sig" > "$OUT/dumps/.state/$db.sig"
   else
@@ -272,7 +277,7 @@ if [ -d "$IROOT" ]; then
       echo "  == $s2 (instance) unchanged, skipped"
       continue
     fi
-    if docker exec "pgi-$s2" pg_dump -U "$iuser" -Fc -Z zstd:9 -d "$s2" > "$OUT/dumps/$s2-$DATE.dump" 2>"$OUT/.err"; then
+    if docker exec "pgi-$s2" pg_dump -U "$iuser" -Fc -Z zstd:level=9,long -d "$s2" > "$OUT/dumps/$s2-$DATE.dump" 2>"$OUT/.err"; then
       echo "  ok dump $s2 (instance, $(wc -c < "$OUT/dumps/$s2-$DATE.dump") bytes)"
       printf '%s' "$isig" > "$OUT/dumps/.state/$s2.sig"
     else
@@ -285,7 +290,7 @@ fi
 rm -f "$OUT/.err"
 
 # ---- layer 2: physical basebackup (for PITR together with the WAL archive)
-if docker exec "$CONT" sh -c "rm -rf /physical/base-$DATE && pg_basebackup -U postgres -D /physical/base-$DATE -Ft -Z client-zstd:9 -X none" 2>"$OUT/.err"; then
+if docker exec "$CONT" sh -c "rm -rf /physical/base-$DATE && pg_basebackup -U postgres -D /physical/base-$DATE -Ft -Z client-zstd:level=9,long -X none" 2>"$OUT/.err"; then
   echo "  ok basebackup base-$DATE"
 else
   echo "  ! basebackup failed: $(head -1 "$OUT/.err")"; rm -f "$OUT/.err"

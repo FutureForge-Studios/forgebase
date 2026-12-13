@@ -13,6 +13,36 @@ the work landed. 1.0.0 is the first public release.
 ### Added
 - Nothing yet. Open an issue or PR to propose the next change.
 
+## [1.4.37] - 2026-12-13
+
+### Changed
+- **zstd long-distance matching for every dump and basebackup**
+  (`-Z zstd:level=9,long`, `client-zstd:level=9,long`): `backup.sh` dumps and
+  basebackup, instance dumps, the `wal-prune.sh` auto-basebackup, and the panel's
+  on-demand dump. Window 2^27 (128 MB) instead of 4 MB, so repeated JSON in
+  far-apart rows dedupes. Measured on `fact_listing_health_daily_y2026m11`
+  (3.1 GB): 235,197,868 -> 157,851,008 bytes (-33%), 157s -> 141s. Verified:
+  `pg_restore` fully decodes it, and a long-mode basebackup from a throwaway
+  container extracts with the host's GNU tar + zstd 1.5.5, the `pitr-restore.sh`
+  path. Old backups are unaffected.
+- **`wal_compression = zstd`** (was `on` = pglz), set by the reconciler with a
+  pglz fallback for builds without zstd. Reload only, no restart. Measured by
+  `VACUUM (FREEZE)` of identical copies of 60k real rows after one checkpoint:
+  125 MB off, 101 MB pglz, 94 MB lz4, 75 MB zstd (-26% vs pglz).
+
+### Fixed
+- **Unrestorable basebackups were kept.** The burst guard, the compaction path
+  and `backup.sh`'s emergency prune cut the WAL archive to the NEWEST basebackup,
+  which strands every older one (`-X none` needs WAL from its own start), yet the
+  keep-N retention still kept them. Found: `base-2026-12-09`, 5.1 GB on a 95%
+  volume. `wal-prune.sh` now runs `drop_unrestorable_basebackups` after every
+  prune: a complete basebackup whose start segment is older than the oldest
+  archived segment is removed; never the newest complete one, never a partial,
+  nothing while the archive is empty. Ordered by manifest start LSN, because
+  directory names misorder a nightly `base-DATE` against an earlier same-day
+  `base-DATE-HHMMSS`. Covered by `wal-prune.sh --selftest` (8 checks; a mutant
+  with the delete disabled fails 2). `infraRev` 14.
+
 ## [1.4.36] - 2026-12-13
 
 ### Fixed

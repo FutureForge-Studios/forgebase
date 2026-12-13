@@ -72,6 +72,76 @@ print("%08X%08X%08X" % (int(r["Timeline"]), int(hi, 16), int(lo, 16) >> 24))
 PYEOF
 }
 
+# A basebackup can only be restored with the WAL from its own START segment on
+# (they are taken with -X none). The burst guard, the compaction path and
+# backup.sh's emergency prune all cut the archive to the NEWEST basebackup, and
+# that silently turned every older one into dead weight that was still kept: on
+# 2026-12-13, base-2026-12-09 held 5.1 GB of a 95%-full data volume and could not
+# have been restored. Rule, applied after every prune whichever path did it:
+# drop a COMPLETE basebackup whose start segment is older than the oldest
+# segment still archived. Never the newest complete one (if the archive is
+# broken it is still the best there is), never a partial (no manifest: backup.sh
+# owns those), and nothing while the archive holds no segments. Order comes from
+# the manifests, not directory names: base-2026-12-13 (nightly, 21:55) sorts
+# BEFORE base-2026-12-13-121946 (auto, 12:19) although it is newer.
+seg_lt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort | head -1)" = "$1" ]; }
+drop_unrestorable_basebackups() {
+  _oldest="$(ls "$OUT/wal" 2>/dev/null | grep -E '^[0-9A-F]{24}\.gz$' | sort | head -1 | cut -c1-24)" || true
+  [ -n "$_oldest" ] || return 0
+  _newest=""
+  for _d in "$OUT"/physical/base-*; do
+    [ -f "$_d/backup_manifest" ] || continue
+    _s="$(manifest_cutseg "$_d")" || continue
+    [ -n "$_s" ] || continue
+    if [ -z "$_newest" ] || seg_lt "$_newest" "$_s"; then _newest="$_s"; fi
+  done
+  for _d in "$OUT"/physical/base-*; do
+    [ -f "$_d/backup_manifest" ] || continue
+    _s="$(manifest_cutseg "$_d")" || continue
+    [ -n "$_s" ] && [ "$_s" != "$_newest" ] || continue
+    if seg_lt "$_s" "$_oldest"; then
+      rm -rf "$_d"
+      echo "wal-prune: removed $(basename "$_d") - its WAL from $_s is no longer archived, so it could not be restored"
+    fi
+  done
+}
+
+# wal-prune.sh --selftest: offline check of drop_unrestorable_basebackups on fake
+# manifests in a temp dir. Touches nothing real. Exit 0 = all hold.
+if [ "${1:-}" = "--selftest" ]; then
+  T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT; OUT="$T"; rc=0
+  mk() { mkdir -p "$T/physical/$1"; [ -z "${2:-}" ] || printf '{"WAL-Ranges":[{"Timeline":1,"Start-LSN":"%s","End-LSN":"0/0"}]}' "$2" > "$T/physical/$1/backup_manifest"; }
+  wal() { for s in "$@"; do : > "$T/wal/00000001000000000000000$s.gz"; done; }
+  reset() { rm -rf "$T/physical" "$T/wal"; mkdir -p "$T/physical" "$T/wal"; }
+  has() { [ -d "$T/physical/$1" ] && r=yes || r=no; [ "$r" = "$2" ] && echo "ok   $3" || { echo "FAIL $3"; rc=1; }; }
+  # 1. archive re-anchored to the new auto basebackup: the old one is dead weight
+  reset; mk base-2026-12-09 0/A000028; mk base-2026-12-13-121946 0/C000028; mk base-2026-12-14
+  wal B C D; : > "$T/wal/00000001000000000000000A.00000028.backup.gz"
+  drop_unrestorable_basebackups >/dev/null
+  has base-2026-12-09 no "drops a basebackup whose start WAL was pruned"
+  has base-2026-12-13-121946 yes "keeps the basebackup the archive is anchored to"
+  has base-2026-12-14 yes "never touches a partial (no manifest)"
+  # 2. name order lies: the nightly base-2026-12-13 is newer than ...-121946
+  reset; mk base-2026-12-13-121946 0/C000028; mk base-2026-12-13 0/E000028; wal E F
+  drop_unrestorable_basebackups >/dev/null
+  has base-2026-12-13 yes "orders by manifest, keeps the truly newest"
+  has base-2026-12-13-121946 no "drops the older one despite its later-sorting name"
+  # 3. empty archive: no evidence, no deletions
+  reset; mk base-2026-12-09 0/A000028; mk base-2026-12-13 0/C000028
+  drop_unrestorable_basebackups >/dev/null
+  has base-2026-12-09 yes "deletes nothing while the archive is empty"
+  # 4. broken archive (newer than every backup): the newest still survives
+  reset; mk base-2026-12-09 0/A000028; mk base-2026-12-13 0/C000028; wal F
+  drop_unrestorable_basebackups >/dev/null
+  has base-2026-12-13 yes "never drops the newest complete basebackup"
+  # 5. routine state: both backups covered by the archive, both kept
+  reset; mk base-2026-12-09 0/A000028; mk base-2026-12-13 0/C000028; wal A B C D
+  drop_unrestorable_basebackups >/dev/null
+  has base-2026-12-09 yes "keeps an older basebackup whose WAL is still archived"
+  [ "$rc" = 0 ] && echo "selftest: all hold" || echo "selftest: FAILURES above"
+  exit "$rc"
+fi
+
 # 1) routine prune: drop WAL older than the oldest kept basebackup needs.
 OLDEST_DIR="$(ls -d "$OUT"/physical/base-* 2>/dev/null | sort | head -1)" || true
 CUTSEG="$([ -n "$OLDEST_DIR" ] && manifest_cutseg "$OLDEST_DIR")" || true
@@ -116,7 +186,7 @@ if [ "${WAL_KB:-0}" -gt $((CAP_KB * 3 / 4)) ]; then
   if [ $((NOW - LAST)) -ge 43200 ] && [ "${FREE_KB:-0}" -gt $((3 * 1024 * 1024)) ]; then
     BB="base-$(date -u +%F-%H%M%S)"
     echo "wal-prune: archive over ${CAP_GB}GB - compacting (fresh basebackup $BB + re-anchor)"
-    if docker exec "$CONT" sh -c "rm -rf /physical/$BB && pg_basebackup -U postgres -D /physical/$BB -Ft -Z client-zstd:9 -X none" 2>/dev/null; then
+    if docker exec "$CONT" sh -c "rm -rf /physical/$BB && pg_basebackup -U postgres -D /physical/$BB -Ft -Z client-zstd:level=9,long -X none" 2>/dev/null; then
       echo "$NOW" > "$STAMP"
       # Keep the newest $KEEP_BASE VALID basebackups. This hardcoded 2 while
       # claiming to use "the same rule as the nightly retention", and it counted
@@ -166,6 +236,9 @@ if [ "${WAL_KB:-0}" -gt "$CAP_KB" ]; then
 else
   rm -f /opt/pgforge/alerts/wal_cap 2>/dev/null || true
 fi
+
+# 2c) never keep a basebackup the archive can no longer restore (see the function)
+drop_unrestorable_basebackups
 
 # 3) watchdogs. Each writes an alert file (System page shows a red banner while
 # one exists) and pings Discord ONCE per episode - on the healthy->unhealthy

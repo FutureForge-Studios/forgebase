@@ -5,7 +5,7 @@ import "net/http"
 // appVersion is the human-facing semantic version shown in the UI. The git short
 // SHA (version, in version.go) remains the exact build identifier used for the
 // commit link and the self-update comparison.
-const appVersion = "1.4.36"
+const appVersion = "1.4.37"
 
 // The changelog is kept in two places that must stay in step: CHANGELOG.md in the
 // repo root (for GitHub) and this structured copy (for the in-app What's New
@@ -25,6 +25,19 @@ type release struct {
 
 // releases, newest first.
 var releases = []release{
+	{
+		Version: "1.4.37", Date: "2026-12-13",
+		Summary: "Backups take a third less space, the database writes a quarter less log, and dead backups stop hogging the disk.",
+		Sections: []changeSection{
+			{"Changed", []string{
+				"Backups now use zstd's long-distance mode. Ordinary compression only looks back about 4 MB for repeated data, so the same JSON payload appearing in rows far apart was stored again every time. Long mode looks back 128 MB. Measured on this server's largest table: a 235 MB dump became 158 MB, a third smaller, and it was slightly faster to make. This applies to the nightly dumps, the cluster snapshots used for point-in-time recovery, and the Download backup button. Restores need nothing new: existing backups and new ones restore the same way.",
+				"The database's write-ahead log now uses zstd instead of the older pglz compression. Measured on real rows from this server: the same work wrote 101 MB of log with pglz and 75 MB with zstd, a quarter less. That means less space taken by the log and by its archive, for the same recovery history. Applied automatically with no restart; servers whose database was built without zstd keep the old setting.",
+			}},
+			{"Fixed", []string{
+				"Old cluster snapshots were kept after they had become impossible to restore. When the disk is under pressure, or the log archive grows past its limit, the archive is cut back to the newest snapshot. Any older snapshot then no longer had the log it needs and could never be restored, but it stayed on disk anyway. On this server that was a 5.1 GB snapshot sitting on a database disk that was 95 percent full. Snapshots that can no longer be restored are now removed automatically. The newest complete snapshot is never removed, and a snapshot still being written is never touched.",
+			}},
+		},
+	},
 	{
 		Version: "1.4.36", Date: "2026-12-13",
 		Summary: "A database hiccup no longer signs you out or gets your own IP banned.",
