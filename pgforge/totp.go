@@ -60,12 +60,15 @@ func totpVerify(secret, code string, t time.Time) bool {
 }
 
 // userTOTP returns (secret, enabled) for a panel user.
-func (a *app) userTOTP(name string) (string, bool) {
+// userTOTP returns the user's 2FA secret and whether it is on. Login paths
+// must treat a non-nil err as "cannot sign in": ignoring it reads as "2FA off"
+// and issues a session without the second factor.
+func (a *app) userTOTP(name string) (string, bool, error) {
 	var sec string
 	var on bool
-	a.db.QueryRow(`SELECT coalesce(totp_secret,''), coalesce(totp_enabled,false)
+	err := a.db.QueryRow(`SELECT coalesce(totp_secret,''), coalesce(totp_enabled,false)
 		FROM users WHERE name=$1`, name).Scan(&sec, &on)
-	return sec, on
+	return sec, on, err
 }
 
 // preauthToken carries "password verified, code pending" across the 2FA step.
@@ -111,10 +114,17 @@ func (a *app) totpSubmit(w http.ResponseWriter, r *http.Request) {
 		a.renderAuth(w, "Locked", "", renderContent(loginForm, map[string]any{"Err": "This account is temporarily locked. Try again in 15 minutes."}))
 		return
 	}
-	sec, on := a.userTOTP(name)
+	sec, on, err := a.userTOTP(name)
+	if err != nil {
+		a.dbUnavailable(w, r, err) // fail closed, never "2FA is off"
+		return
+	}
 	if !on || sec == "" {
 		// 2FA was disabled between steps; the password already passed
-		a.setSession(w, r, name, remember)
+		if err := a.setSession(w, r, name, remember); err != nil {
+			a.dbUnavailable(w, r, err)
+			return
+		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -127,7 +137,10 @@ func (a *app) totpSubmit(w http.ResponseWriter, r *http.Request) {
 			"Token": r.FormValue("token"), "Err": "Wrong code - codes rotate every 30 seconds."}))
 		return
 	}
-	a.setSession(w, r, name, remember)
+	if err := a.setSession(w, r, name, remember); err != nil {
+		a.dbUnavailable(w, r, err)
+		return
+	}
 	a.auditRaw(name, ip, "login", "panel (2fa)")
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -147,7 +160,7 @@ func (a *app) totpSetup(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) totpConfirm(w http.ResponseWriter, r *http.Request) {
 	name := currentUser(r)
-	sec, _ := a.userTOTP(name)
+	sec, _, _ := a.userTOTP(name)
 	if sec == "" || !totpVerify(sec, r.FormValue("code"), time.Now()) {
 		redirectErr(w, r, "/account", "That code did not match - try the current one.")
 		return
@@ -159,7 +172,11 @@ func (a *app) totpConfirm(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) totpDisable(w http.ResponseWriter, r *http.Request) {
 	name := currentUser(r)
-	sec, on := a.userTOTP(name)
+	sec, on, err := a.userTOTP(name)
+	if err != nil { // unreadable must not skip the code check below
+		redirectErr(w, r, "/account", "Could not read your 2FA settings - try again.")
+		return
+	}
 	if on && !totpVerify(sec, r.FormValue("code"), time.Now()) {
 		redirectErr(w, r, "/account", "Enter a current code to turn 2FA off.")
 		return

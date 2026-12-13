@@ -13,6 +13,33 @@ the work landed. 1.0.0 is the first public release.
 ### Added
 - Nothing yet. Open an issue or PR to propose the next change.
 
+## [1.4.36] - 2026-12-13
+
+### Fixed
+- **A panel database error signed users out and got their IP banned.**
+  `sessionName()` and the user-exists check in `auth()` ignored their `Scan`
+  error, so a failed query read as "no session" or "no such user", and the
+  second branch cleared the cookie. `loginSubmit` treated a failed account
+  lookup as a wrong password and logged `FAILED LOGIN`, which the
+  `forgebase-panel` fail2ban jail counts. On 2026-12-13 the data volume filled,
+  every new Postgres backend died with `could not write init file`, and the
+  owner was looped back to `/login` on every click, then banned. All of these
+  paths now answer `503` via `dbUnavailable()`, touch no cookie, and record no
+  failed attempt. `setSession` returns an error instead of issuing a cookie with
+  no session row behind it. Covered by `auth_test.go` against an unreachable DB.
+- **2FA failed open on a DB error.** `userTOTP` ignored its error, so an
+  unreadable flag meant "2FA off": the login and 2FA-submit paths then issued a
+  session on the password alone, and `totpDisable` skipped its code check.
+  `userTOTP` now returns the error and those paths fail closed.
+- **`restore-test.sh` measured free space on the wrong filesystem.** It checked
+  `$OUT` (root disk) while restoring into the live cluster on the volume. It now
+  measures `/opt/pgforge/data` and skips unless the restore keeps it at or below
+  80%. Cleanup uses `DROP DATABASE ... WITH (FORCE)`, verifies the drop, and on
+  failure logs it and writes `/opt/pgforge/alerts/restore_test_stranded`. The
+  2026-12-01 run left a 7.3 GB `pgforge_restore_test` because its drop error went
+  to `/dev/null`. SIGTERM/INT/HUP now also run the cleanup. Covered by the
+  offline `scripts/restore-test.selftest.sh`. `infraRev` 13.
+
 ## [1.4.35] - 2026-10-01
 
 ### Fixed

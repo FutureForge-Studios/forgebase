@@ -5,7 +5,7 @@ import "net/http"
 // appVersion is the human-facing semantic version shown in the UI. The git short
 // SHA (version, in version.go) remains the exact build identifier used for the
 // commit link and the self-update comparison.
-const appVersion = "1.4.35"
+const appVersion = "1.4.36"
 
 // The changelog is kept in two places that must stay in step: CHANGELOG.md in the
 // repo root (for GitHub) and this structured copy (for the in-app What's New
@@ -25,6 +25,17 @@ type release struct {
 
 // releases, newest first.
 var releases = []release{
+	{
+		Version: "1.4.36", Date: "2026-12-13",
+		Summary: "A database hiccup no longer signs you out or gets your own IP banned.",
+		Sections: []changeSection{
+			{"Fixed", []string{
+				"When the panel could not reach its own database, it treated that as \"you are not signed in\". Clicking anything, Delete included, sent you back to the login page and threw your session cookie away, and signing in failed even with the right password. Those failures counted as wrong passwords, so after three of them the server's brute-force protection banned your IP address and the whole site became unreachable for you. This happened for real when the data disk filled up. Now you get a clear \"Database unavailable\" page instead. Nothing is changed, you stay signed in, and it never counts as a failed login.",
+				"Two-factor sign-in now fails safe. If the panel could not read whether your account has two-factor turned on, it used to assume it was off and let the password alone through. It now refuses and asks you to try again. Turning two-factor off is protected the same way.",
+				"The monthly backup restore test checked free space on the wrong disk and could fill the database disk. It restores a copy into the live database server but measured the backup disk, which has plenty of room. It now measures the database disk and skips the test unless there is room to restore and still stay under 80 percent full. Its cleanup also used to fail silently, which once left a 7.3 GB copy behind for twelve days. Cleanup now forces the drop, checks that the copy is gone, and puts a red banner on the System page if it is not.",
+			}},
+		},
+	},
 	{
 		Version: "1.4.35", Date: "2026-10-01",
 		Summary: "After a reboot, the database waits for its disk instead of starting on an empty one.",

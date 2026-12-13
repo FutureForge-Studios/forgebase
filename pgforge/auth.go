@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -35,7 +37,10 @@ func (a *app) sign(msg string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func (a *app) setSession(w http.ResponseWriter, r *http.Request, name string, remember bool) {
+// setSession fails (and sets no cookie) when the session row cannot be stored:
+// a cookie with no row behind it is rejected on the very next request, which
+// is a login that silently bounces straight back to the login page.
+func (a *app) setSession(w http.ResponseWriter, r *http.Request, name string, remember bool) error {
 	ttl := 12 * time.Hour
 	if remember {
 		ttl = 7 * 24 * time.Hour // "remember me" on a trusted device
@@ -47,8 +52,10 @@ func (a *app) setSession(w http.ResponseWriter, r *http.Request, name string, re
 	if len(ua) > 200 {
 		ua = ua[:200]
 	}
-	a.db.Exec(`INSERT INTO panel_sessions(id, user_name, ip, ua, expires_at)
-		VALUES ($1,$2,$3,$4,$5)`, sid, name, clientIP(r), ua, time.Now().Add(ttl))
+	if _, err := a.db.Exec(`INSERT INTO panel_sessions(id, user_name, ip, ua, expires_at)
+		VALUES ($1,$2,$3,$4,$5)`, sid, name, clientIP(r), ua, time.Now().Add(ttl)); err != nil {
+		return err
+	}
 	exp := strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)
 	b64 := base64.RawURLEncoding.EncodeToString([]byte(name))
 	val := b64 + "." + exp + "." + sid + "." + a.sign("session:"+exp+":"+b64+":"+sid)
@@ -57,6 +64,32 @@ func (a *app) setSession(w http.ResponseWriter, r *http.Request, name string, re
 		// Secure only when the request is actually HTTPS, so the cookie works
 		// behind Caddy (production) and on a plain-HTTP dev/test box alike.
 		HttpOnly: true, Secure: requestIsHTTPS(r), SameSite: http.SameSiteLaxMode, MaxAge: int(ttl.Seconds()),
+	})
+	return nil
+}
+
+// dbUnavailable answers when the panel's own database cannot be queried. It
+// must never look like "signed out" or "wrong password". On 2026-12-13 a full
+// data disk made every NEW Postgres connection fail: the session lookup read
+// the error as "no session", the user-exists check then cleared the cookie,
+// and logins that hit the error were logged as FAILED LOGIN until fail2ban
+// banned the owner's IP. Nothing is changed and no cookie is touched here.
+func (a *app) dbUnavailable(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("panel db unavailable on %s %s: %v", r.Method, r.URL.Path, err)
+	w.Header().Set("Retry-After", "10")
+	if !strings.Contains(r.Header.Get("Accept"), "text/html") {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "panel database unavailable, retry shortly"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	authTmpl.Execute(w, map[string]any{
+		"Title":    "Database unavailable",
+		"Subtitle": "ForgeBase could not reach its own database just now.",
+		"Body": template.HTML(`<p class="muted" style="font-size:13px;margin:0 0 1rem">This request was not processed and nothing was changed. You have not been signed out. ` +
+			`Try again in a moment. If it keeps happening, the data disk may be full.</p>` +
+			`<a class="btn btn-primary" href="/">Try again</a>`),
+		"Brand": brandBurst(true),
 	})
 }
 
@@ -71,10 +104,13 @@ func hashPassword(pw string) (string, error) {
 	return string(b), err
 }
 
-func (a *app) sessionName(r *http.Request) (string, bool) {
+// sessionName returns the signed-in user. err is set only when the panel
+// database could not answer: that is "unknown", never "signed out" (see
+// dbUnavailable), so callers that gate access must not treat it as !ok.
+func (a *app) sessionName(r *http.Request) (string, bool, error) {
 	c, err := r.Cookie("pgforge_session")
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	parts := strings.SplitN(c.Value, ".", 4)
 	if len(parts) == 3 {
@@ -82,35 +118,37 @@ func (a *app) sessionName(r *http.Request) (string, bool) {
 		b64, exp, sig := parts[0], parts[1], parts[2]
 		e, err := strconv.ParseInt(exp, 10, 64)
 		if err != nil || time.Now().Unix() > e {
-			return "", false
+			return "", false, nil
 		}
 		if subtle.ConstantTimeCompare([]byte(a.sign("session:"+exp+":"+b64)), []byte(sig)) != 1 {
-			return "", false
+			return "", false, nil
 		}
 		nb, _ := base64.RawURLEncoding.DecodeString(b64)
-		return string(nb), true
+		return string(nb), true, nil
 	}
 	if len(parts) != 4 {
-		return "", false
+		return "", false, nil
 	}
 	b64, exp, sid, sig := parts[0], parts[1], parts[2], parts[3]
 	e, err := strconv.ParseInt(exp, 10, 64)
 	if err != nil || time.Now().Unix() > e {
-		return "", false
+		return "", false, nil
 	}
 	if subtle.ConstantTimeCompare([]byte(a.sign("session:"+exp+":"+b64+":"+sid)), []byte(sig)) != 1 {
-		return "", false
+		return "", false, nil
 	}
 	// the server-side row is the revocation switch: no row, no session
 	var live bool
-	a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM panel_sessions WHERE id=$1 AND expires_at > now())`, sid).Scan(&live)
+	if err := a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM panel_sessions WHERE id=$1 AND expires_at > now())`, sid).Scan(&live); err != nil {
+		return "", false, err
+	}
 	if !live {
-		return "", false
+		return "", false, nil
 	}
 	a.db.Exec(`UPDATE panel_sessions SET last_seen=now(), ip=$2
 		WHERE id=$1 AND last_seen < now() - interval '5 minutes'`, sid, clientIP(r))
 	nb, _ := base64.RawURLEncoding.DecodeString(b64)
-	return string(nb), true
+	return string(nb), true, nil
 }
 
 // sessionID returns the current request's session row id ("" for legacy or
@@ -141,7 +179,11 @@ func currentUser(r *http.Request) string {
 
 func (a *app) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		name, ok := a.sessionName(r)
+		name, ok, err := a.sessionName(r)
+		if err != nil {
+			a.dbUnavailable(w, r, err)
+			return
+		}
 		if !ok {
 			// Personal API keys authenticate programmatic callers (the CLI):
 			// Authorization: Bearer fbk_<token>, matched by stored hash.
@@ -170,7 +212,10 @@ func (a *app) auth(next http.HandlerFunc) http.HandlerFunc {
 		// row and is exempt.
 		if name != a.cfg.panelUser {
 			var exists bool
-			a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE name=$1)`, name).Scan(&exists)
+			if err := a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE name=$1)`, name).Scan(&exists); err != nil {
+				a.dbUnavailable(w, r, err) // NOT "no such user": that branch deletes the cookie
+				return
+			}
 			if !exists {
 				http.SetCookie(w, &http.Cookie{Name: "pgforge_session", Value: "", Path: "/", MaxAge: -1})
 				http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -199,7 +244,7 @@ func (a *app) auth(next http.HandlerFunc) http.HandlerFunc {
 // ----------------------------------------------------------------- login
 
 func (a *app) loginPage(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.sessionName(r); ok {
+	if _, ok, _ := a.sessionName(r); ok {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -225,7 +270,10 @@ func (a *app) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	// through to the normal failure path (IP limits, delays, fail2ban).
 	if subtle.ConstantTimeCompare([]byte(id), []byte(a.cfg.panelUser)) == 1 &&
 		subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.panelPass)) == 1 {
-		a.setSession(w, r, a.cfg.panelUser, remember)
+		if err := a.setSession(w, r, a.cfg.panelUser, remember); err != nil {
+			a.dbUnavailable(w, r, err)
+			return
+		}
 		a.auditRaw(a.cfg.panelUser, ip, "login", "panel (admin)")
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
@@ -234,10 +282,17 @@ func (a *app) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	// Resolve the account BEFORE the lockout check, and key the lockout by the
 	// canonical email - an account is reachable by email OR name, so keying on
 	// the raw submitted id would give an attacker two alias keys per account.
+	// A lookup ERROR is not a wrong password: counting it as one logs FAILED
+	// LOGIN, and three of those get the user's IP banned by fail2ban.
 	var name, email, hash string
-	found := a.db.QueryRow(`SELECT name, email, pass_hash FROM users
+	err := a.db.QueryRow(`SELECT name, email, pass_hash FROM users
 		WHERE lower(email)=lower($1) OR lower(name)=lower($1)`, id).
-		Scan(&name, &email, &hash) == nil
+		Scan(&name, &email, &hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		a.dbUnavailable(w, r, err)
+		return
+	}
+	found := err == nil
 	lockKey := id
 	if found {
 		lockKey = email
@@ -251,13 +306,22 @@ func (a *app) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found && bcrypt.CompareHashAndPassword([]byte(hash), []byte(pass)) == nil {
-		if sec, on := a.userTOTP(name); on && sec != "" {
+		// fail CLOSED: an unreadable 2FA flag must not mean "no 2FA"
+		sec, on, err := a.userTOTP(name)
+		if err != nil {
+			a.dbUnavailable(w, r, err)
+			return
+		}
+		if on && sec != "" {
 			a.auditRaw(name, ip, "login-2fa-pending", "panel")
 			a.renderAuth(w, "Two-factor code", "Enter the 6-digit code from your authenticator app.",
 				renderContent(totpForm, map[string]any{"Token": a.preauthToken(name, remember)}))
 			return
 		}
-		a.setSession(w, r, name, remember)
+		if err := a.setSession(w, r, name, remember); err != nil {
+			a.dbUnavailable(w, r, err)
+			return
+		}
 		a.auditRaw(name, ip, "login", "panel")
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
@@ -343,7 +407,7 @@ func (a *app) logout(w http.ResponseWriter, r *http.Request) {
 // ----------------------------------------------------------------- register
 
 func (a *app) registerPage(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.sessionName(r); ok {
+	if _, ok, _ := a.sessionName(r); ok {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -503,7 +567,7 @@ func (a *app) accountPage(w http.ResponseWriter, r *http.Request) {
 	aiBase, _, aiModel := a.aiConfigFor(name)
 	var aiHasKey bool
 	a.db.QueryRow(`SELECT ai_key_enc IS NOT NULL FROM users WHERE name=$1`, name).Scan(&aiHasKey)
-	totpSec, totpOn := a.userTOTP(name)
+	totpSec, totpOn, _ := a.userTOTP(name)
 	// authenticator label: the EMAIL identifies the account (owner request);
 	// the display name only as a fallback when no email is set
 	totpLabel := email
